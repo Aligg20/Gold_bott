@@ -21,7 +21,8 @@ import threading
 # =========================
 
 TOKEN = os.environ.get("BOT_TOKEN")
-CHANNEL_ID = os.environ.get("CHANNEL_ID")
+CHANNEL_ID = int(os.environ.get("CHANNEL_ID"))
+CHANNEL_LINK = os.environ.get("CHANNEL_LINK", "")
 
 ADMINS = list(
     map(
@@ -179,7 +180,7 @@ async def handle_message(
 
 📞 جهت انجام معاملات لطفا تماس بگیرید:
 09133650701 - 03132239231
-📢 {CHANNEL_ID}
+📢 {CHANNEL_LINK}
 """
 
         state[user_id]["preview"] = msg
