@@ -484,6 +484,101 @@ async def sitetest(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # =========================
+# لاگین به سایت (نام کاربری و رمز فقط از متغیرهای محیطی)
+# =========================
+
+SITE_USER = os.environ.get("SITE_USER", "")
+SITE_PASS = os.environ.get("SITE_PASS", "")
+SITE_LOGIN_URL = os.environ.get(
+    "SITE_LOGIN_URL", "https://p.arafigold.ir/professional/auth/login"
+)
+
+
+def site_login():
+    """لاگین می‌کند و (session, پاسخ صفحهٔ بعد از ورود) را برمی‌گرداند."""
+    if not SITE_USER or not SITE_PASS:
+        raise ValueError("SITE_USER و SITE_PASS در Render تنظیم نشده‌اند.")
+
+    s = requests.Session()
+    s.headers.update({"User-Agent": "Mozilla/5.0"})
+
+    r = s.get(SITE_LOGIN_URL, timeout=20)
+    r.raise_for_status()
+
+    m = (
+        re.search(r'name=["\']_token["\'][^>]*value=["\']([^"\']+)', r.text)
+        or re.search(r'value=["\']([^"\']+)["\'][^>]*name=["\']_token["\']', r.text)
+    )
+    if not m:
+        raise ValueError("توکن _token در صفحهٔ لاگین پیدا نشد.")
+
+    r = s.post(
+        SITE_LOGIN_URL,
+        data={
+            "_token": m.group(1),
+            "identity": SITE_USER,
+            "password": SITE_PASS,
+        },
+        timeout=20,
+        allow_redirects=True,
+    )
+    r.raise_for_status()
+
+    if "/auth/login" in r.url:
+        raise ValueError("ورود ناموفق بود (نام کاربری یا رمز اشتباه است؟).")
+
+    return s, r
+
+
+def inspect_after_login() -> str:
+    try:
+        s, r = site_login()
+    except Exception as e:
+        return f"❌ {type(e).__name__}: {e}"
+
+    text = r.text
+    lines = [f"✅ ورود موفق\nآدرس بعد از ورود: {r.url}"]
+
+    title = re.search(r"<title[^>]*>(.*?)</title>", text, re.S | re.I)
+    if title:
+        lines.append("عنوان: " + htmllib.unescape(title.group(1).strip())[:100])
+
+    # لینک‌های صفحه، برای پیدا کردن صفحهٔ قیمت
+    lines.append("\nلینک‌ها:")
+    seen = 0
+    for href, label in re.findall(
+        r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', text, re.S | re.I
+    ):
+        label = htmllib.unescape(re.sub(r"<[^>]+>", " ", label))
+        label = re.sub(r"\s+", " ", label).strip()
+        if not label or href.startswith(("#", "javascript")):
+            continue
+        lines.append(f"  - {label[:40]} → {href[:120]}")
+        seen += 1
+        if seen >= 25:
+            break
+
+    # متن‌های اطراف «آبشده»
+    plain = htmllib.unescape(re.sub(r"<[^>]+>", " ", text))
+    plain = re.sub(r"\s+", " ", plain)
+    hits = [m.start() for m in re.finditer("آبشده", plain)][:5]
+    lines.append("\nمتن اطراف «آبشده»:" if hits else "\nکلمهٔ «آبشده» در این صفحه پیدا نشد.")
+    for pos in hits:
+        lines.append("  … " + plain[max(0, pos - 40): pos + 140] + " …")
+
+    return "\n".join(lines)[:3800]
+
+
+async def sitelogin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMINS:
+        return
+
+    await update.message.reply_text("⏳ در حال ورود به سایت...")
+    result = await asyncio.to_thread(inspect_after_login)
+    await update.message.reply_text(result)
+
+
+# =========================
 # هندلر خطاهای کلی
 # =========================
 
@@ -499,6 +594,7 @@ app = ApplicationBuilder().token(TOKEN).post_init(post_init).build()
 
 app.add_handler(CommandHandler("start", start))
 app.add_handler(CommandHandler("sitetest", sitetest))
+app.add_handler(CommandHandler("sitelogin", sitelogin))
 app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 app.add_handler(CallbackQueryHandler(handle_buttons))
 app.add_error_handler(error_handler)
