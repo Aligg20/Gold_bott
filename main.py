@@ -424,6 +424,66 @@ async def post_init(application):
 
 
 # =========================
+# تست دسترسی به سایت (فقط برای عیب‌یابی، دستور /sitetest)
+# =========================
+
+SITE_URL = os.environ.get("SITE_URL", "https://p.arafigold.ir")
+
+
+def inspect_site() -> str:
+    try:
+        r = requests.get(
+            SITE_URL,
+            timeout=20,
+            headers={"User-Agent": "Mozilla/5.0"},
+            allow_redirects=True,
+        )
+    except Exception as e:
+        return f"❌ به سایت نرسید:\n{type(e).__name__}: {e}"
+
+    lines = [
+        f"وضعیت: {r.status_code}",
+        f"آدرس نهایی: {r.url}",
+        f"نوع محتوا: {r.headers.get('content-type', '?')}",
+        f"حجم: {len(r.text)} کاراکتر",
+    ]
+
+    title = re.search(r"<title[^>]*>(.*?)</title>", r.text, re.S | re.I)
+    if title:
+        lines.append("عنوان صفحه: " + htmllib.unescape(title.group(1).strip())[:100])
+
+    forms = re.findall(r"<form\b(.*?)>(.*?)</form>", r.text, re.S | re.I)
+    if not forms:
+        lines.append("فرمی در HTML پیدا نشد (ممکن است لاگین با جاوااسکریپت/API باشد).")
+
+    for i, (attrs, body) in enumerate(forms, 1):
+        action = re.search(r'action\s*=\s*["\']([^"\']*)', attrs, re.I)
+        method = re.search(r'method\s*=\s*["\']([^"\']*)', attrs, re.I)
+        lines.append(
+            f"\nفرم {i}: action={action.group(1) if action else '-'} "
+            f"method={method.group(1) if method else '-'}"
+        )
+        for inp in re.findall(r"<input\b([^>]*)>", body, re.I):
+            name = re.search(r'name\s*=\s*["\']([^"\']*)', inp, re.I)
+            itype = re.search(r'type\s*=\s*["\']([^"\']*)', inp, re.I)
+            lines.append(
+                f"  - input name={name.group(1) if name else '-'} "
+                f"type={itype.group(1) if itype else 'text'}"
+            )
+
+    return "\n".join(lines)[:3500]
+
+
+async def sitetest(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMINS:
+        return
+
+    await update.message.reply_text("⏳ در حال بررسی دسترسی به سایت...")
+    result = await asyncio.to_thread(inspect_site)
+    await update.message.reply_text(result)
+
+
+# =========================
 # هندلر خطاهای کلی
 # =========================
 
@@ -438,6 +498,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 app = ApplicationBuilder().token(TOKEN).post_init(post_init).build()
 
 app.add_handler(CommandHandler("start", start))
+app.add_handler(CommandHandler("sitetest", sitetest))
 app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 app.add_handler(CallbackQueryHandler(handle_buttons))
 app.add_error_handler(error_handler)
