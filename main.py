@@ -333,8 +333,8 @@ async def show_discount_menu(query, notice: str = ""):
         "💰 مبلغ کسر برای «خرید ما از شما»\n"
         f"مقدار فعلی: {cur:,} تومان\n\n"
         "✏️ مبلغ جدید را به‌صورت عدد بفرست (مثلاً 250000).\n\n"
-        "از قیمت بعدی اعمال می‌شود و تا ری‌استارت بعدی سرویس می‌ماند؛ "
-        "بعد از آن به مقدار پیش‌فرض Render برمی‌گردد."
+        "از قیمت بعدی اعمال می‌شود. اگر ربات دوباره راه‌اندازی شود، "
+        "به مقدار پیش‌فرض برمی‌گردد."
     )
 
     try:
@@ -457,7 +457,9 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         except Exception as e:
             logger.exception("Failed to send to channel")
-            await query.edit_message_text(f"❌ ارسال به کانال ناموفق بود:\n{e}")
+            await query.edit_message_text(
+                "❌ ارسال به کانال ناموفق بود. چند لحظه بعد دوباره امتحان کن."
+            )
             return
 
         log_price(user_state["buy_price"], user_state["sell_price"], user_id)
@@ -590,7 +592,7 @@ async def auto_loop(application):
                 result = "اطلاعیهٔ پایان مظنه روی کانال گذاشته شد."
             except Exception as e:
                 logger.exception("Failed to send closing announcement")
-                result = f"⚠️ ارسال اطلاعیه روی کانال ناموفق بود:\n{e}"
+                result = "⚠️ ارسال اطلاعیه روی کانال ناموفق بود."
 
             await notify_admins(
                 application,
@@ -635,8 +637,8 @@ async def auto_loop(application):
                 auto_state["failed"] = True
                 await notify_admins(
                     application,
-                    f"⚠️ ارسال خودکار قیمت ناموفق بود:\n{e}\n"
-                    "تا برطرف‌شدن، چیزی روی کانال ارسال نمی‌شود.",
+                    "⚠️ دریافت قیمت ناموفق بود و فعلاً چیزی روی کانال ارسال نمی‌شود.\n"
+                    "ربات خودش دوباره تلاش می‌کند.",
                 )
 
 
@@ -722,7 +724,7 @@ SITE_LOGIN_URL = os.environ.get(
 def site_login():
     """لاگین می‌کند و (session, پاسخ صفحهٔ بعد از ورود) را برمی‌گرداند."""
     if not SITE_USER or not SITE_PASS:
-        raise ValueError("SITE_USER و SITE_PASS در Render تنظیم نشده‌اند.")
+        raise ValueError("اطلاعات ورود به سایت تنظیم نشده است.")
 
     s = requests.Session()
     s.headers.update({"User-Agent": "Mozilla/5.0"})
