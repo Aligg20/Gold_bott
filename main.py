@@ -13,6 +13,7 @@ import jdatetime
 from pytz import timezone
 from flask import Flask
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import BadRequest
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -58,6 +59,39 @@ SOURCE_URL = os.environ.get("SOURCE_URL", "https://t.me/s/dntala")
 AUTO_INTERVAL = int(os.environ.get("AUTO_INTERVAL", 120))  # ثانیه
 # مبلغی که از قیمت مبدأ کم می‌شود تا «خرید ما از شما» به دست بیاید (تومان)
 BUY_DISCOUNT = int(os.environ.get("BUY_DISCOUNT", 300000))
+
+# مبلغ کسر فعلی؛ از دکمه‌های ربات قابل تغییر است و با ری‌استارت به BUY_DISCOUNT برمی‌گردد
+settings = {"discount": BUY_DISCOUNT}
+
+
+def current_discount() -> int:
+    return settings["discount"]
+
+
+# آخرین قیمت ارسال‌شده (برای نشان‌دادن 🔺/🔻 نسبت به پیام قبلی)
+last_posted = {"date": None, "sell": None, "buy": None}
+
+
+def get_prev():
+    today = datetime.now(timezone(TZ)).date()
+    if last_posted["date"] != today:
+        return None, None
+    return last_posted["sell"], last_posted["buy"]
+
+
+def set_last_posted(buy: int, sell: int):
+    last_posted.update(
+        date=datetime.now(timezone(TZ)).date(),
+        sell=sell,
+        buy=buy,
+    )
+
+
+def change_arrow(now: int, prev) -> str:
+    if prev is None or now == prev:
+        return ""
+    diff = abs(now - prev)
+    return f" 🔺 {diff:,}" if now > prev else f" 🔻 {diff:,}"
 # منبع قیمت: "site" (سایت لاگین‌دار، پیش‌فرض) یا "channel" (کانال تلگرام مبدأ)
 PRICE_SOURCE = os.environ.get("PRICE_SOURCE", "site")
 # ساعتی که ارسال خودکار هر روز، در هر حالتی، متوقف می‌شود (به وقت تهران)
@@ -79,6 +113,95 @@ auto_state = {
 }
 
 state = {}
+
+# آمار قیمت امروز (در حافظه؛ با ری‌استارت سرویس صفر می‌شود)
+day_stats = {
+    "date": None,
+    "count": 0,
+    "changes": 0,
+    "sell_first": None,
+    "sell_last": None,
+    "sell_high": None,
+    "sell_low": None,
+    "sell_high_time": "",
+    "sell_low_time": "",
+    "buy_high": None,
+    "buy_low": None,
+}
+
+
+def record_price(buy: int, sell: int):
+    now = datetime.now(timezone(TZ))
+    today = now.date()
+    hhmm = now.strftime("%H:%M")
+
+    if day_stats["date"] != today:
+        day_stats.update(
+            date=today,
+            count=1,
+            changes=0,
+            sell_first=sell,
+            sell_last=sell,
+            sell_high=sell,
+            sell_low=sell,
+            sell_high_time=hhmm,
+            sell_low_time=hhmm,
+            buy_high=buy,
+            buy_low=buy,
+        )
+        return
+
+    if sell != day_stats["sell_last"]:
+        day_stats["changes"] += 1
+
+    if sell > day_stats["sell_high"]:
+        day_stats["sell_high"] = sell
+        day_stats["sell_high_time"] = hhmm
+
+    if sell < day_stats["sell_low"]:
+        day_stats["sell_low"] = sell
+        day_stats["sell_low_time"] = hhmm
+
+    day_stats["buy_high"] = max(day_stats["buy_high"], buy)
+    day_stats["buy_low"] = min(day_stats["buy_low"], buy)
+    day_stats["sell_last"] = sell
+    day_stats["count"] += 1
+
+
+def _stats_valid() -> bool:
+    today = datetime.now(timezone(TZ)).date()
+    return day_stats["date"] == today and day_stats["sell_high"] is not None
+
+
+def build_analysis() -> str:
+    """گزارش توصیفی امروز، فقط از روی قیمت‌های ثبت‌شده (بدون پیش‌بینی)."""
+    if not _stats_valid() or day_stats["count"] < 2:
+        return ""
+
+    first = day_stats["sell_first"]
+    last = day_stats["sell_last"]
+    high = day_stats["sell_high"]
+    low = day_stats["sell_low"]
+
+    change = last - first
+    pct = change / first * 100
+
+    if change > 0:
+        move = f"افزایش {change:,} تومان، {abs(pct):.2f} درصد"
+    elif change < 0:
+        move = f"کاهش {abs(change):,} تومان، {abs(pct):.2f} درصد"
+    else:
+        move = "بدون تغییر نسبت به ابتدای روز"
+
+    lines = [
+        "📊 گزارش قیمت امروز:",
+        f"قیمت فروش مثقال از {first:,} شروع شد و روی {last:,} بسته شد ({move}).",
+        f"بیشترین قیمت ساعت {day_stats['sell_high_time']} ({high:,}) "
+        f"و کمترین قیمت ساعت {day_stats['sell_low_time']} ({low:,}) ثبت شد.",
+    ]
+
+    return "\n".join(lines)
+
 
 weekday_map = {
     "Saturday": "شنبه",
@@ -110,11 +233,15 @@ def build_message(buy: int, sell: int) -> str:
     fa_day = weekday_map.get(jdate.strftime("%A"), "")
     date_str = jdate.strftime("%Y/%m/%d")
 
+    prev_sell, prev_buy = get_prev()
+    sell_arrow = change_arrow(sell, prev_sell)
+    buy_arrow = change_arrow(buy, prev_buy)
+
     return f"""📅 {fa_day} {date_str}
 💰 آبشده نقدی ⬇️
 ◀️ هر مثقال:
-🟢 فروش ما به شما : {sell:,}
-🔴 خرید ما از شما : {buy:,}
+🟢 فروش ما به شما : {sell:,}{sell_arrow}
+🔴 خرید ما از شما : {buy:,}{buy_arrow}
 
 ◀️ هر گرم:
 🟢 فروش ما به شما : {sell_gram:,}
@@ -158,18 +285,63 @@ async def send_main_menu(update_or_query, context, notice: str = ""):
     keyboard = [
         [InlineKeyboardButton("✅ ثبت قیمت جدید", callback_data="start_price")],
         [auto_button],
+        [
+            InlineKeyboardButton(
+                f"💰 مبلغ کسر خرید: {current_discount():,}",
+                callback_data="disc_menu",
+            )
+        ],
     ]
     markup = InlineKeyboardMarkup(keyboard)
 
     text = ""
     if notice:
         text += notice + "\n\n"
-    text += f"🤖 ارسال خودکار: {status}\n\nمی‌خوای چیکار کنی؟"
+    text += (
+        f"🤖 ارسال خودکار: {status}\n"
+        f"💰 مبلغ کسر خرید: {current_discount():,} تومان\n\n"
+        "می‌خوای چیکار کنی؟"
+    )
 
     if isinstance(update_or_query, Update):
         await update_or_query.message.reply_text(text, reply_markup=markup)
     else:
-        await update_or_query.edit_message_text(text, reply_markup=markup)
+        try:
+            await update_or_query.edit_message_text(text, reply_markup=markup)
+        except BadRequest as e:
+            if "not modified" not in str(e).lower():
+                raise
+
+
+async def show_discount_menu(query, notice: str = ""):
+    cur = current_discount()
+
+    keyboard = [
+        [
+            InlineKeyboardButton(
+                f"🔄 بازگشت به پیش‌فرض ({BUY_DISCOUNT:,})",
+                callback_data="disc_reset",
+            )
+        ],
+        [InlineKeyboardButton("🔙 بازگشت به منو", callback_data="back_to_menu")],
+    ]
+
+    text = ""
+    if notice:
+        text += notice + "\n\n"
+    text += (
+        "💰 مبلغ کسر برای «خرید ما از شما»\n"
+        f"مقدار فعلی: {cur:,} تومان\n\n"
+        "✏️ مبلغ جدید را به‌صورت عدد بفرست (مثلاً 250000).\n\n"
+        "از قیمت بعدی اعمال می‌شود و تا ری‌استارت بعدی سرویس می‌ماند؛ "
+        "بعد از آن به مقدار پیش‌فرض Render برمی‌گردد."
+    )
+
+    try:
+        await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            raise
 
 
 # =========================
@@ -196,16 +368,27 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_id not in ADMINS:
         return
 
-    if user_id not in state or state[user_id].get("step") not in ["buy", "sell"]:
+    if user_id not in state or state[user_id].get("step") not in ["buy", "sell", "discount"]:
         return
 
-    text = update.message.text.replace(",", "")
+    text = update.message.text.translate(_DIGITS).replace(",", "").strip()
 
     if not text.isdigit():
         await update.message.reply_text("❗ لطفاً فقط عدد وارد کنید.")
         return
 
     value = int(text)
+
+    if state[user_id]["step"] == "discount":
+        settings["discount"] = value
+        state.pop(user_id, None)
+        logger.info("Discount set to %s by admin %s", value, user_id)
+        await send_main_menu(
+            update,
+            context,
+            f"✅ مبلغ کسر شد {value:,} تومان و از قیمت بعدی اعمال می‌شود.",
+        )
+        return
 
     if state[user_id]["step"] == "buy":
         state[user_id]["buy_price"] = value
@@ -278,6 +461,8 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         log_price(user_state["buy_price"], user_state["sell_price"], user_id)
+        record_price(user_state["buy_price"], user_state["sell_price"])
+        set_last_posted(user_state["buy_price"], user_state["sell_price"])
 
         state.pop(user_id, None)
         await query.edit_message_text("✅ قیمت ارسال شد.")
@@ -324,6 +509,24 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.info("Auto posting stopped by admin %s", user_id)
         await send_main_menu(query, context, "⏹ ارسال خودکار متوقف شد.")
 
+    # -------------------------
+    # تنظیم مبلغ کسر خرید (با دکمه)
+    # -------------------------
+
+    elif query.data == "disc_menu":
+        state[user_id] = {"step": "discount"}
+        await show_discount_menu(query)
+
+    elif query.data == "disc_reset":
+        state.pop(user_id, None)
+        settings["discount"] = BUY_DISCOUNT
+        logger.info("Discount reset to default %s by admin %s", BUY_DISCOUNT, user_id)
+        await show_discount_menu(query, f"🔄 به مقدار پیش‌فرض برگشت ({BUY_DISCOUNT:,}).")
+
+    elif query.data == "back_to_menu":
+        state.pop(user_id, None)
+        await send_main_menu(query, context)
+
 
 # =========================
 # خواندن خودکار قیمت از کانال مبدأ
@@ -368,6 +571,17 @@ async def auto_loop(application):
         if is_after_stop_time():
             auto_state["enabled"] = False  # اول خاموش، تا پیام اطلاعیه فقط یک بار برود
 
+            # تحلیل روز، قبل از اطلاعیه (اگر خطا داد، اطلاعیه باز هم ارسال می‌شود)
+            try:
+                analysis = build_analysis()
+                if analysis:
+                    await application.bot.send_message(
+                        chat_id=CHANNEL_ID,
+                        text=analysis,
+                    )
+            except Exception:
+                logger.exception("Failed to send daily analysis")
+
             try:
                 await application.bot.send_message(
                     chat_id=CHANNEL_ID,
@@ -395,7 +609,7 @@ async def auto_loop(application):
                 sell, buy = await asyncio.to_thread(fetch_site_prices)
             else:
                 sell = await asyncio.to_thread(fetch_source_price)
-                buy = sell - BUY_DISCOUNT
+                buy = sell - current_discount()
 
             # اگر در حین خواندن، ادمین متوقفش کرد یا ساعت گذشت، نفرست
             if not auto_state["enabled"] or is_after_stop_time():
@@ -404,6 +618,8 @@ async def auto_loop(application):
             msg = build_message(buy, sell)
             await application.bot.send_message(chat_id=CHANNEL_ID, text=msg)
             log_price(buy, sell, "auto")
+            record_price(buy, sell)
+            set_last_posted(buy, sell)
 
             if auto_state["failed"]:
                 auto_state["failed"] = False
@@ -662,7 +878,7 @@ def fetch_site_prices():
     r.raise_for_status()
 
     sell = _link_number(r.text, "buy")
-    buy = sell - BUY_DISCOUNT
+    buy = sell - current_discount()
 
     return sell, buy
 
