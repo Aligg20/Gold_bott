@@ -1,6 +1,7 @@
 import os
 import re
 import csv
+import time
 import asyncio
 import logging
 import threading
@@ -53,11 +54,27 @@ DATA_FILE = "prices.csv"
 MESGHAL_TO_GRAM = 4.3318
 
 # ---- خواندن خودکار از کانال مبدأ ----
-AUTO_ENABLED = os.environ.get("AUTO_ENABLED", "1") == "1"
 SOURCE_URL = os.environ.get("SOURCE_URL", "https://t.me/s/dntala")
 AUTO_INTERVAL = int(os.environ.get("AUTO_INTERVAL", 120))  # ثانیه
 # مبلغی که از قیمت مبدأ کم می‌شود تا «خرید ما از شما» به دست بیاید (تومان)
 BUY_DISCOUNT = int(os.environ.get("BUY_DISCOUNT", 300000))
+# ساعتی که ارسال خودکار هر روز، در هر حالتی، متوقف می‌شود (به وقت تهران)
+STOP_HOUR = int(os.environ.get("STOP_HOUR", 19))
+
+# پیامی که ساعت توقف، قبل از بسته‌شدن ارسال خودکار روی کانال گذاشته می‌شود
+CLOSING_ANNOUNCEMENT = """📢 اطلاعیه
+از ساعت ۷ شب به بعد، مظنه در کانال اعلام نخواهد شد.
+📞 جهت دریافت مظنه و قیمت، لطفاً به‌صورت تلفنی تماس بگیرید.
+با تشکر از همراهی شما 🙏
+شماره تماس معاملات : 09133650701
+"""
+
+# وضعیت ارسال خودکار (هر بار ری‌استارت سرویس، خاموش شروع می‌شود)
+auto_state = {
+    "enabled": False,
+    "last_post": 0.0,
+    "failed": False,
+}
 
 state = {}
 
@@ -72,6 +89,10 @@ weekday_map = {
 }
 
 _DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٬،", "01234567890123456789,,")
+
+
+def is_after_stop_time() -> bool:
+    return datetime.now(timezone(TZ)).hour >= STOP_HOUR
 
 
 # =========================
@@ -120,20 +141,33 @@ def log_price(buy: int, sell: int, who):
 # منوی اصلی
 # =========================
 
-async def send_main_menu(update_or_query, context):
+async def send_main_menu(update_or_query, context, notice: str = ""):
+    if auto_state["enabled"]:
+        status = "🟢 روشن"
+        auto_button = InlineKeyboardButton(
+            "⏹ توقف ارسال خودکار", callback_data="auto_stop"
+        )
+    else:
+        status = "🔴 خاموش"
+        auto_button = InlineKeyboardButton(
+            "▶️ شروع ارسال خودکار", callback_data="auto_start"
+        )
+
     keyboard = [
-        [InlineKeyboardButton("✅ ثبت قیمت جدید", callback_data="start_price")]
+        [InlineKeyboardButton("✅ ثبت قیمت جدید", callback_data="start_price")],
+        [auto_button],
     ]
     markup = InlineKeyboardMarkup(keyboard)
 
+    text = ""
+    if notice:
+        text += notice + "\n\n"
+    text += f"🤖 ارسال خودکار: {status}\n\nمی‌خوای چیکار کنی؟"
+
     if isinstance(update_or_query, Update):
-        await update_or_query.message.reply_text(
-            "می‌خوای چیکار کنی؟", reply_markup=markup
-        )
+        await update_or_query.message.reply_text(text, reply_markup=markup)
     else:
-        await update_or_query.edit_message_text(
-            "می‌خوای چیکار کنی؟", reply_markup=markup
-        )
+        await update_or_query.edit_message_text(text, reply_markup=markup)
 
 
 # =========================
@@ -250,6 +284,44 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         state.pop(user_id, None)
         await query.edit_message_text("❌ عملیات لغو شد.")
 
+    # -------------------------
+    # شروع ارسال خودکار
+    # -------------------------
+
+    elif query.data == "auto_start":
+        if auto_state["enabled"]:
+            await send_main_menu(query, context, "ℹ️ ارسال خودکار از قبل روشن است.")
+            return
+
+        if is_after_stop_time():
+            await send_main_menu(
+                query,
+                context,
+                f"⛔ بعد از ساعت {STOP_HOUR} امکان شروع ارسال خودکار نیست. "
+                "از فردا می‌توانید روشن کنید.",
+            )
+            return
+
+        auto_state["enabled"] = True
+        auto_state["failed"] = False
+        auto_state["last_post"] = 0.0  # اولین ارسال بلافاصله
+        logger.info("Auto posting started by admin %s", user_id)
+
+        await send_main_menu(
+            query,
+            context,
+            f"✅ ارسال خودکار شروع شد و ساعت {STOP_HOUR} خودکار متوقف می‌شود.",
+        )
+
+    # -------------------------
+    # توقف ارسال خودکار
+    # -------------------------
+
+    elif query.data == "auto_stop":
+        auto_state["enabled"] = False
+        logger.info("Auto posting stopped by admin %s", user_id)
+        await send_main_menu(query, context, "⏹ ارسال خودکار متوقف شد.")
+
 
 # =========================
 # خواندن خودکار قیمت از کانال مبدأ
@@ -284,38 +356,71 @@ async def notify_admins(application, text: str):
 
 
 async def auto_loop(application):
-    failed = False
-
     while True:
+        await asyncio.sleep(5)
+
+        if not auto_state["enabled"]:
+            continue
+
+        # توقف اجباری در ساعت مقرر، در هر حالتی
+        if is_after_stop_time():
+            auto_state["enabled"] = False  # اول خاموش، تا پیام اطلاعیه فقط یک بار برود
+
+            try:
+                await application.bot.send_message(
+                    chat_id=CHANNEL_ID,
+                    text=CLOSING_ANNOUNCEMENT,
+                )
+                result = "اطلاعیهٔ پایان مظنه روی کانال گذاشته شد."
+            except Exception as e:
+                logger.exception("Failed to send closing announcement")
+                result = f"⚠️ ارسال اطلاعیه روی کانال ناموفق بود:\n{e}"
+
+            await notify_admins(
+                application,
+                f"⏹ ساعت {STOP_HOUR} شد؛ ارسال خودکار متوقف شد.\n{result}\n"
+                "برای شروع دوباره، از منوی ربات روشنش کنید.",
+            )
+            continue
+
+        if time.monotonic() - auto_state["last_post"] < AUTO_INTERVAL and auto_state["last_post"] != 0.0:
+            continue
+
+        auto_state["last_post"] = time.monotonic()
+
         try:
             sell = await asyncio.to_thread(fetch_source_price)
             buy = sell - BUY_DISCOUNT
+
+            # اگر در حین خواندن، ادمین متوقفش کرد یا ساعت گذشت، نفرست
+            if not auto_state["enabled"] or is_after_stop_time():
+                continue
 
             msg = build_message(buy, sell)
             await application.bot.send_message(chat_id=CHANNEL_ID, text=msg)
             log_price(buy, sell, "auto")
 
-            if failed:
-                failed = False
+            if auto_state["failed"]:
+                auto_state["failed"] = False
                 await notify_admins(application, "✅ ارسال خودکار دوباره برقرار شد.")
 
         except Exception as e:
             logger.exception("Auto post failed")
-            if not failed:
-                failed = True
+            if not auto_state["failed"]:
+                auto_state["failed"] = True
                 await notify_admins(
                     application,
                     f"⚠️ ارسال خودکار قیمت ناموفق بود:\n{e}\n"
                     "تا برطرف‌شدن، چیزی روی کانال ارسال نمی‌شود.",
                 )
 
-        await asyncio.sleep(AUTO_INTERVAL)
-
 
 async def post_init(application):
-    if AUTO_ENABLED:
-        application.create_task(auto_loop(application))
-        logger.info("Auto price loop started (every %s sec)", AUTO_INTERVAL)
+    application.create_task(auto_loop(application))
+    logger.info(
+        "Auto loop ready (off until an admin starts it; stops daily at %s:00)",
+        STOP_HOUR,
+    )
 
 
 # =========================
