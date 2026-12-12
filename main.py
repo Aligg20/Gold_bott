@@ -411,6 +411,10 @@ async def auto_loop(application):
 
         except Exception as e:
             logger.exception("Auto post failed")
+            global _site_session
+            _site_session = None  # دفعهٔ بعد از نو لاگین کن
+            # بعد از خطا ۳ دقیقه بیشتر صبر کن تا لاگین‌های پشت‌سرهم باعث قفل‌شدن حساب نشود
+            auto_state["last_post"] = time.monotonic() + 180
             if not auto_state["failed"]:
                 auto_state["failed"] = True
                 await notify_admins(
@@ -546,7 +550,18 @@ def site_login():
     r.raise_for_status()
 
     if "/auth/login" in r.url:
-        raise ValueError("ورود ناموفق بود (نام کاربری یا رمز اشتباه است؟).")
+        found = re.findall(
+            r'class=["\'][^"\']*(?:alert|invalid-feedback|text-danger|error)[^"\']*["\'][^>]*>(.*?)</',
+            r.text,
+            re.S | re.I,
+        )
+        msgs = []
+        for f in found:
+            clean = re.sub(r"\s+", " ", htmllib.unescape(re.sub(r"<[^>]+>", " ", f))).strip()
+            if clean and clean not in msgs:
+                msgs.append(clean[:150])
+        reason = " | ".join(msgs[:3]) or "سایت پیام خطایی نشان نداد"
+        raise ValueError(f"ورود ناموفق بود. پیام سایت: {reason}")
 
     return s, r
 
