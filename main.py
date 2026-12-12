@@ -58,6 +58,8 @@ SOURCE_URL = os.environ.get("SOURCE_URL", "https://t.me/s/dntala")
 AUTO_INTERVAL = int(os.environ.get("AUTO_INTERVAL", 120))  # ثانیه
 # مبلغی که از قیمت مبدأ کم می‌شود تا «خرید ما از شما» به دست بیاید (تومان)
 BUY_DISCOUNT = int(os.environ.get("BUY_DISCOUNT", 300000))
+# منبع قیمت: "site" (سایت لاگین‌دار، پیش‌فرض) یا "channel" (کانال تلگرام مبدأ)
+PRICE_SOURCE = os.environ.get("PRICE_SOURCE", "site")
 # ساعتی که ارسال خودکار هر روز، در هر حالتی، متوقف می‌شود (به وقت تهران)
 STOP_HOUR = int(os.environ.get("STOP_HOUR", 19))
 
@@ -389,8 +391,11 @@ async def auto_loop(application):
         auto_state["last_post"] = time.monotonic()
 
         try:
-            sell = await asyncio.to_thread(fetch_source_price)
-            buy = sell - BUY_DISCOUNT
+            if PRICE_SOURCE == "site":
+                sell, buy = await asyncio.to_thread(fetch_site_prices)
+            else:
+                sell = await asyncio.to_thread(fetch_source_price)
+                buy = sell - BUY_DISCOUNT
 
             # اگر در حین خواندن، ادمین متوقفش کرد یا ساعت گذشت، نفرست
             if not auto_state["enabled"] or is_after_stop_time():
@@ -592,6 +597,59 @@ async def sitelogin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("⏳ در حال ورود به سایت...")
     result = await asyncio.to_thread(inspect_after_login)
     await update.message.reply_text(result)
+
+
+# =========================
+# خواندن قیمت آبشده از داشبورد سایت
+# =========================
+
+DASHBOARD_URL = os.environ.get(
+    "SITE_DASHBOARD_URL", "https://p.arafigold.ir/professional/dashboard"
+)
+
+_site_session = None
+
+
+def _link_number(page: str, kind: str) -> int:
+    """عدد داخل لینک سفارش (type=buy یا type=sell) برای محصول ۱ (آبشده)."""
+    m = re.search(
+        r"product_id=1(?:&amp;|&)type=" + kind + r"[^>]*>(.*?)</a>",
+        page,
+        re.S | re.I,
+    )
+    if not m:
+        raise ValueError(f"قیمت {kind} در داشبورد پیدا نشد (ساختار صفحه عوض شده؟)")
+
+    digits = re.sub(r"<[^>]+>", " ", m.group(1)).translate(_DIGITS)
+    digits = re.sub(r"[^\d]", "", digits)
+    if not digits:
+        raise ValueError(f"عدد قیمت {kind} خالی بود.")
+    return int(digits)
+
+
+def fetch_site_prices():
+    """(فروش ما به شما، خرید ما از شما) را برمی‌گرداند.
+
+    عدد لینک type=buy در داشبورد همان «فروش ما به شما» است و
+    «خرید ما از شما» = آن عدد منهای BUY_DISCOUNT (قیمت type=sell سایت استفاده نمی‌شود).
+    """
+    global _site_session
+
+    if _site_session is None:
+        _site_session, _ = site_login()
+
+    r = _site_session.get(DASHBOARD_URL, timeout=60)
+    if "/auth/login" in r.url:  # سشن منقضی شده، دوباره وارد شو
+        _site_session, _ = site_login()
+        r = _site_session.get(DASHBOARD_URL, timeout=60)
+        if "/auth/login" in r.url:
+            raise ValueError("بعد از ورود دوباره، باز به صفحهٔ لاگین برگشت.")
+    r.raise_for_status()
+
+    sell = _link_number(r.text, "buy")
+    buy = sell - BUY_DISCOUNT
+
+    return sell, buy
 
 
 # =========================
