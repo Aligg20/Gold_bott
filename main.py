@@ -502,8 +502,16 @@ def site_login():
     s = requests.Session()
     s.headers.update({"User-Agent": "Mozilla/5.0"})
 
-    r = s.get(SITE_LOGIN_URL, timeout=20)
+    t0 = time.monotonic()
+    try:
+        r = s.get(SITE_LOGIN_URL, timeout=60)
+    except Exception as e:
+        raise ValueError(
+            f"مرحلهٔ ۱ (باز کردن صفحهٔ لاگین) خطا داد بعد از {time.monotonic() - t0:.0f} ثانیه: "
+            f"{type(e).__name__}"
+        )
     r.raise_for_status()
+    get_secs = time.monotonic() - t0
 
     m = (
         re.search(r'name=["\']_token["\'][^>]*value=["\']([^"\']+)', r.text)
@@ -512,16 +520,24 @@ def site_login():
     if not m:
         raise ValueError("توکن _token در صفحهٔ لاگین پیدا نشد.")
 
-    r = s.post(
-        SITE_LOGIN_URL,
-        data={
-            "_token": m.group(1),
-            "identity": SITE_USER,
-            "password": SITE_PASS,
-        },
-        timeout=20,
-        allow_redirects=True,
-    )
+    t1 = time.monotonic()
+    try:
+        r = s.post(
+            SITE_LOGIN_URL,
+            data={
+                "_token": m.group(1),
+                "identity": SITE_USER,
+                "password": SITE_PASS,
+            },
+            timeout=60,
+            allow_redirects=True,
+        )
+    except Exception as e:
+        raise ValueError(
+            f"مرحلهٔ ۱ (صفحهٔ لاگین) موفق بود ({get_secs:.0f} ثانیه) ولی "
+            f"مرحلهٔ ۲ (ارسال نام کاربری و رمز) خطا داد بعد از "
+            f"{time.monotonic() - t1:.0f} ثانیه: {type(e).__name__}"
+        )
     r.raise_for_status()
 
     if "/auth/login" in r.url:
