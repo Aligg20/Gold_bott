@@ -1,9 +1,13 @@
 import os
+import re
 import csv
+import asyncio
 import logging
 import threading
+import html as htmllib
 from datetime import datetime
 
+import requests
 import jdatetime
 from pytz import timezone
 from flask import Flask
@@ -48,6 +52,13 @@ DATA_FILE = "prices.csv"
 # تبدیل مثقال به گرم
 MESGHAL_TO_GRAM = 4.3318
 
+# ---- خواندن خودکار از کانال مبدأ ----
+AUTO_ENABLED = os.environ.get("AUTO_ENABLED", "1") == "1"
+SOURCE_URL = os.environ.get("SOURCE_URL", "https://t.me/s/dntala")
+AUTO_INTERVAL = int(os.environ.get("AUTO_INTERVAL", 120))  # ثانیه
+# مبلغی که از قیمت مبدأ کم می‌شود تا «خرید ما از شما» به دست بیاید (تومان)
+BUY_DISCOUNT = int(os.environ.get("BUY_DISCOUNT", 300000))
+
 state = {}
 
 weekday_map = {
@@ -59,6 +70,50 @@ weekday_map = {
     "Thursday": "پنج‌شنبه",
     "Friday": "جمعه",
 }
+
+_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٬،", "01234567890123456789,,")
+
+
+# =========================
+# ساخت متن پیام کانال
+# =========================
+
+def build_message(buy: int, sell: int) -> str:
+    buy_gram = int(buy / MESGHAL_TO_GRAM)
+    sell_gram = int(sell / MESGHAL_TO_GRAM)
+
+    tehran_now = datetime.now(timezone(TZ))
+    jdate = jdatetime.date.fromgregorian(date=tehran_now.date())
+    fa_day = weekday_map.get(jdate.strftime("%A"), "")
+    date_str = jdate.strftime("%Y/%m/%d")
+
+    return f"""📅 {fa_day} {date_str}
+💰 آبشده نقدی ⬇️
+◀️ هر مثقال:
+🟢 فروش ما به شما : {sell:,}
+🔴 خرید ما از شما : {buy:,}
+
+◀️ هر گرم:
+🟢 فروش ما به شما : {sell_gram:,}
+🔴 خرید ما از شما : {buy_gram:,}
+
+📞 جهت انجام معاملات لطفا تماس بگیرید:
+09133650701 - 03132239231
+📢 {CHANNEL_LINK}
+"""
+
+
+def log_price(buy: int, sell: int, who):
+    try:
+        with open(DATA_FILE, "a", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerow([
+                datetime.now(timezone(TZ)),
+                buy,
+                sell,
+                who,
+            ])
+    except Exception:
+        logger.exception("Failed to write CSV")
 
 
 # =========================
@@ -96,7 +151,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # =========================
-# پیام‌های متنی
+# پیام‌های متنی (ثبت دستی)
 # =========================
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -116,19 +171,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     value = int(text)
 
-    # -------------------------
-    # قیمت خرید
-    # -------------------------
-
     if state[user_id]["step"] == "buy":
         state[user_id]["buy_price"] = value
         state[user_id]["step"] = "sell"
         await update.message.reply_text("قیمت فروش مثقال رو وارد کن:")
         return
-
-    # -------------------------
-    # قیمت فروش
-    # -------------------------
 
     buy = state[user_id]["buy_price"]
     sell = value
@@ -141,28 +188,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     state[user_id]["sell_price"] = sell
 
-    buy_gram = int(buy / MESGHAL_TO_GRAM)
-    sell_gram = int(sell / MESGHAL_TO_GRAM)
-
-    tehran_now = datetime.now(timezone(TZ))
-    jdate = jdatetime.date.fromgregorian(date=tehran_now.date())
-    fa_day = weekday_map.get(jdate.strftime("%A"), "")
-    date_str = jdate.strftime("%Y/%m/%d")
-
-    msg = f"""📅 {fa_day} {date_str}
-💰 آبشده نقدی ⬇️
-◀️ هر مثقال:
-🟢 فروش ما به شما : {sell:,}
-🔴 خرید ما از شما : {buy:,}
-
-◀️ هر گرم:
-🟢 فروش ما به شما : {sell_gram:,}
-🔴 خرید ما از شما : {buy_gram:,}
-
-📞 جهت انجام معاملات لطفا تماس بگیرید:
-09133650701 - 03132239231
-📢 {CHANNEL_LINK}
-"""
+    msg = build_message(buy, sell)
 
     state[user_id]["preview"] = msg
     state[user_id]["step"] = "confirm"
@@ -192,17 +218,9 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await query.answer()
 
-    # -------------------------
-    # ثبت قیمت جدید
-    # -------------------------
-
     if query.data == "start_price":
         state[user_id] = {"step": "buy"}
         await query.edit_message_text("قیمت خرید مثقال رو وارد کن:")
-
-    # -------------------------
-    # ارسال به کانال
-    # -------------------------
 
     elif query.data == "send_confirm":
         user_state = state.get(user_id)
@@ -223,27 +241,81 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(f"❌ ارسال به کانال ناموفق بود:\n{e}")
             return
 
-        try:
-            with open(DATA_FILE, "a", newline="", encoding="utf-8") as f:
-                csv.writer(f).writerow([
-                    datetime.now(timezone(TZ)),
-                    user_state["buy_price"],
-                    user_state["sell_price"],
-                    user_id,
-                ])
-        except Exception:
-            logger.exception("Failed to write CSV")
+        log_price(user_state["buy_price"], user_state["sell_price"], user_id)
 
         state.pop(user_id, None)
         await query.edit_message_text("✅ قیمت ارسال شد.")
 
-    # -------------------------
-    # لغو
-    # -------------------------
-
     elif query.data == "cancel":
         state.pop(user_id, None)
         await query.edit_message_text("❌ عملیات لغو شد.")
+
+
+# =========================
+# خواندن خودکار قیمت از کانال مبدأ
+# =========================
+
+def fetch_source_price() -> int:
+    """آخرین قیمت آبشده (خرید) را از صفحهٔ عمومی کانال مبدأ می‌خواند."""
+    r = requests.get(
+        SOURCE_URL,
+        timeout=15,
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    r.raise_for_status()
+
+    text = re.sub(r"<[^>]+>", " ", r.text)
+    text = htmllib.unescape(text).translate(_DIGITS)
+
+    matches = re.findall(r"آبشده[^0-9]{0,40}?خرید\s*:\s*([\d,]+)", text)
+    if not matches:
+        raise ValueError("قیمت آبشده در صفحهٔ مبدأ پیدا نشد (فرمت پیام عوض شده؟)")
+
+    # آخرین پیام صفحه جدیدترین است
+    return int(matches[-1].replace(",", ""))
+
+
+async def notify_admins(application, text: str):
+    for admin_id in ADMINS:
+        try:
+            await application.bot.send_message(chat_id=admin_id, text=text)
+        except Exception:
+            logger.exception("Failed to notify admin %s", admin_id)
+
+
+async def auto_loop(application):
+    failed = False
+
+    while True:
+        try:
+            sell = await asyncio.to_thread(fetch_source_price)
+            buy = sell - BUY_DISCOUNT
+
+            msg = build_message(buy, sell)
+            await application.bot.send_message(chat_id=CHANNEL_ID, text=msg)
+            log_price(buy, sell, "auto")
+
+            if failed:
+                failed = False
+                await notify_admins(application, "✅ ارسال خودکار دوباره برقرار شد.")
+
+        except Exception as e:
+            logger.exception("Auto post failed")
+            if not failed:
+                failed = True
+                await notify_admins(
+                    application,
+                    f"⚠️ ارسال خودکار قیمت ناموفق بود:\n{e}\n"
+                    "تا برطرف‌شدن، چیزی روی کانال ارسال نمی‌شود.",
+                )
+
+        await asyncio.sleep(AUTO_INTERVAL)
+
+
+async def post_init(application):
+    if AUTO_ENABLED:
+        application.create_task(auto_loop(application))
+        logger.info("Auto price loop started (every %s sec)", AUTO_INTERVAL)
 
 
 # =========================
@@ -258,7 +330,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 # Telegram Application
 # =========================
 
-app = ApplicationBuilder().token(TOKEN).build()
+app = ApplicationBuilder().token(TOKEN).post_init(post_init).build()
 
 app.add_handler(CommandHandler("start", start))
 app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
