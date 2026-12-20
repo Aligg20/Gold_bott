@@ -68,6 +68,23 @@ def current_discount() -> int:
     return settings["discount"]
 
 
+# قیمت‌های قابل انتخاب: شمارهٔ محصول در سایت -> نام روی دکمه
+PRODUCT_NAMES = {
+    1: "نقدی",
+    2: os.environ.get("PRODUCT2_NAME", "مظنه حواله"),
+}
+
+# تیتر پیام کانال برای هر قیمت
+PRODUCT_TITLES = {
+    1: "آبشده نقدی",
+    2: os.environ.get("PRODUCT2_TITLE", "آبشده"),
+}
+
+
+def product_title(product_id: int) -> str:
+    return PRODUCT_TITLES.get(product_id, "آبشده")
+
+
 # آخرین قیمت ارسال‌شده (برای نشان‌دادن 🔺/🔻 نسبت به پیام قبلی)
 last_posted = {"date": None, "sell": None, "buy": None}
 
@@ -110,6 +127,7 @@ auto_state = {
     "enabled": False,
     "last_post": 0.0,
     "failed": False,
+    "product_id": 1,
 }
 
 state = {}
@@ -224,7 +242,7 @@ def is_after_stop_time() -> bool:
 # ساخت متن پیام کانال
 # =========================
 
-def build_message(buy: int, sell: int) -> str:
+def build_message(buy: int, sell: int, product_id: int = 1) -> str:
     buy_gram = int(buy / MESGHAL_TO_GRAM)
     sell_gram = int(sell / MESGHAL_TO_GRAM)
 
@@ -238,7 +256,7 @@ def build_message(buy: int, sell: int) -> str:
     buy_arrow = change_arrow(buy, prev_buy)
 
     return f"""📅 {fa_day} {date_str}
-💰 آبشده نقدی ⬇️
+💰 {product_title(product_id)} ⬇️
 ◀️ هر مثقال:
 🟢 فروش ما به شما : {sell:,}{sell_arrow}
 🔴 خرید ما از شما : {buy:,}{buy_arrow}
@@ -272,7 +290,7 @@ def log_price(buy: int, sell: int, who):
 
 async def send_main_menu(update_or_query, context, notice: str = ""):
     if auto_state["enabled"]:
-        status = "🟢 روشن"
+        status = f"🟢 روشن ({PRODUCT_NAMES.get(auto_state['product_id'], '')})"
         auto_button = InlineKeyboardButton(
             "⏹ توقف ارسال خودکار", callback_data="auto_stop"
         )
@@ -491,15 +509,52 @@ async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+        keyboard = [
+            [InlineKeyboardButton(f"💰 {PRODUCT_NAMES[1]}", callback_data="auto_go:1")],
+            [InlineKeyboardButton(f"💰 {PRODUCT_NAMES[2]}", callback_data="auto_go:2")],
+            [InlineKeyboardButton("🔙 بازگشت به منو", callback_data="back_to_menu")],
+        ]
+        await query.edit_message_text(
+            "با کدام قیمت ارسال شود؟",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+
+    elif query.data.startswith("auto_go:"):
+        product_id = int(query.data.split(":", 1)[1])
+
+        if product_id not in PRODUCT_NAMES:
+            return
+
+        if auto_state["enabled"]:
+            await send_main_menu(query, context, "ℹ️ ارسال خودکار از قبل روشن است.")
+            return
+
+        if is_after_stop_time():
+            await send_main_menu(
+                query,
+                context,
+                f"⛔ بعد از ساعت {STOP_HOUR} امکان شروع ارسال خودکار نیست. "
+                "از فردا می‌توانید روشن کنید.",
+            )
+            return
+
+        if product_id != auto_state["product_id"]:
+            day_stats["date"] = None  # آمار روز مربوط به قیمت دیگری بوده
+
+        auto_state["product_id"] = product_id
         auto_state["enabled"] = True
         auto_state["failed"] = False
         auto_state["last_post"] = 0.0  # اولین ارسال بلافاصله
-        logger.info("Auto posting started by admin %s", user_id)
+        last_posted.update(date=None, sell=None, buy=None)  # 🔺/🔻 از نو شروع شود
+        logger.info(
+            "Auto posting started by admin %s with product %s", user_id, product_id
+        )
 
         await send_main_menu(
             query,
             context,
-            f"✅ ارسال خودکار شروع شد و ساعت {STOP_HOUR} خودکار متوقف می‌شود.",
+            f"✅ ارسال خودکار با قیمت «{PRODUCT_NAMES[product_id]}» شروع شد "
+            f"و ساعت {STOP_HOUR} خودکار متوقف می‌شود.",
         )
 
     # -------------------------
@@ -617,7 +672,7 @@ async def auto_loop(application):
             if not auto_state["enabled"] or is_after_stop_time():
                 continue
 
-            msg = build_message(buy, sell)
+            msg = build_message(buy, sell, auto_state["product_id"])
             await application.bot.send_message(chat_id=CHANNEL_ID, text=msg)
             log_price(buy, sell, "auto")
             record_price(buy, sell)
@@ -843,10 +898,10 @@ DASHBOARD_URL = os.environ.get(
 _site_session = None
 
 
-def _link_number(page: str, kind: str) -> int:
+def _link_number(page: str, kind: str, product_id: int = 1) -> int:
     """عدد داخل لینک سفارش (type=buy یا type=sell) برای محصول ۱ (آبشده)."""
     m = re.search(
-        r"product_id=1(?:&amp;|&)type=" + kind + r"[^>]*>(.*?)</a>",
+        rf"product_id={product_id}(?:&amp;|&)type={kind}" + r"[^>]*>(.*?)</a>",
         page,
         re.S | re.I,
     )
@@ -879,7 +934,7 @@ def fetch_site_prices():
             raise ValueError("بعد از ورود دوباره، باز به صفحهٔ لاگین برگشت.")
     r.raise_for_status()
 
-    sell = _link_number(r.text, "buy")
+    sell = _link_number(r.text, "buy", auto_state["product_id"])
     buy = sell - current_discount()
 
     return sell, buy
